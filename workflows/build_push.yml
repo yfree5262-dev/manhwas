@@ -1,0 +1,136 @@
+name: Build & Publish Extensions
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Necesario para hacer push a la rama de publicación del mismo repositorio.
+# Además de habilitar "Read and write permissions" en Settings > Actions > General.
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  # Ajusta la versión de Java a la que exija tu fork (17, 21 o 25 en Keiyoushi actual)
+  JAVA_VERSION: '25'
+  PUBLISH_BRANCH: repo
+
+jobs:
+  build-and-publish:
+    name: Build, sign & publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout source (main)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: temurin
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Decode signing key & export certificate
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::Falta el secreto SIGNING_KEY (Base64 de release.jks)"
+            exit 1
+          fi
+          printf '%s' "$SIGNING_KEY" | base64 -d > signingkey.jks
+          chmod 600 signingkey.jks
+          keytool -exportcert \
+            -keystore signingkey.jks \
+            -alias "$ALIAS" \
+            -storepass "$KEY_STORE_PASSWORD" \
+            -file signing-cert.der
+
+      - name: Build release extensions
+        env:
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          mapfile -t TASKS < <(
+            find src -mindepth 3 -maxdepth 3 -name build.gradle.kts -print | sort |
+            while IFS= read -r f; do
+              dir=$(dirname "$f")
+              echo ":${dir//\//:}:assembleRelease"
+            done
+          )
+          if [ "${#TASKS[@]}" -eq 0 ]; then
+            echo "::error::No se encontraron módulos en src/<idioma>/<fuente>/build.gradle.kts"
+            exit 1
+          fi
+          echo "Compilando ${#TASKS[@]} extensiones..."
+          ./gradlew "${TASKS[@]}"
+
+      - name: Checkout publish branch
+        id: checkout-repo
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          ref: ${{ env.PUBLISH_BRANCH }}
+          path: repo
+          persist-credentials: false
+
+      # Permite que el primer run funcione aunque la rama "repo" aún no exista
+      - name: Bootstrap publish directory
+        if: steps.checkout-repo.outcome == 'failure'
+        run: |
+          rm -rf repo
+          mkdir -p repo
+
+      - name: Generate indices & copy artifacts
+        env:
+          # Opcional: define la variable de repositorio PAGES_BASE_URL si usas dominio propio
+          # o un sitio de usuario (<usuario>.github.io).
+          REPO_BASE_URL: ${{ vars.PAGES_BASE_URL || format('https://{0}.github.io/{1}', github.repository_owner, github.event.repository.name) }}
+        run: |
+          python3 .github/scripts/publish-repo.py \
+            --source-root . \
+            --dest repo \
+            --signing-cert signing-cert.der \
+            --base-url "$REPO_BASE_URL" \
+            --repo-name "Mis extensiones" \
+            --badge "EXT" \
+            --website "https://github.com/${{ github.repository }}"
+
+      - name: Commit & push to publish branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            git init -b "$PUBLISH_BRANCH"
+          fi
+          git add -A
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Sin cambios para publicar"
+            exit 0
+          fi
+          git commit -m "Publish extensions from ${GITHUB_SHA::7}"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${PUBLISH_BRANCH}"
+
+      - name: Remove signing artifacts
+        if: always()
+        run: rm -f signingkey.jks signing-cert.der
